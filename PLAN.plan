@@ -1,0 +1,247 @@
+# 项目规划：数组排序库（Array Sorting Library）
+
+> 命令来源：`/cc-plan 完成数组排序`
+> 规划日期：2026-07-17
+> 技术栈：TypeScript / JavaScript + Vite + Vitest（测试与基准对比）
+> 范围：多算法对比库 + 单元测试 + 性能基准
+> 产出形式：本文档为唯一规划产出，不附带脚手架代码
+
+---
+
+## 0. 总体目标与非目标
+
+**目标**
+- 从零实现一套常用排序算法，统一接口，便于横向对比正确性与性能。
+- 提供「自定义比较器」「稳定性」「类型泛化」「降序/升序」开关，作为可复用工具库。
+- 构建「算法 vs 规模」基准曲线，量化各算法在 best/avg/worst 下的表现。
+- 在性能瓶颈点配套优化方案（混合排序、迭代化、Pivot 策略、TypedArray 等）。
+
+**非目标**
+- 不替代_stdlib `Array.prototype.sort`（引擎内 TimSort/Introsort 已经过高度优化），本库定位为教学对比与可控定制场景。
+- 不追求 C/Rust 级的微秒级极致性能，重点是「算法复杂度差异」的可观察性。
+
+**质量门槛**
+- 单元测试覆盖率 ≥ 95%（分支覆盖）。
+- 所有公开算法对「等值元素」保持稳定/非稳定契约一致。
+- 基准结果可复现（固定随机种子 + 多轮取中位数）。
+
+---
+
+## 1. 项目结构与工具链（阶段 P0：脚手架，非功能）
+
+按“新特性逐步开发”原则，基础设施先行，但仅规划、不在此处落代码。
+
+**目录规划**
+```
+first-test-app/
+├─ package.json            # npm 脚本：test / bench / lint / build
+├─ tsconfig.json           # strict: true, target ES2020+, module ESNext
+├─ vite.config.ts          # 仅 bench 用（若引入 vitest bench）
+├─ src/
+│  ├─ types.ts             # Comparator<T>, SortOptions, SortOrder
+│  ├─ utils/
+│  │  ├─ compare.ts        # 默认比较器、ascending/descending 包装
+│  │  ├─ swap.ts           # 原地交换（含 XOR 变体对比）
+│  │  └─ isSorted.ts       # 断言辅助，测试与基准校验用
+│  ├─ algorithms/
+│  │  ├─ bubbleSort.ts
+│  │  ├─ insertionSort.ts
+│  │  ├─ selectionSort.ts
+│  │  ├─ quickSort.ts
+│  │  ├─ mergeSort.ts
+│  │  ├─ heapSort.ts
+│  │  └─ timSortLite.ts    # 教学型精简 TimSort（见 P3）
+│  ├─ hybrid/
+│  │  └─ introsort.ts      # P4 性能优化产物：Introsort
+│  ├─ index.ts             # 统一导出 + sort() 调度入口
+│  └─ bench/
+│     ├─ datasets.ts       # 随机/近有序/逆序/少量唯一值/全等 数据集工厂
+│     └─ run.ts            # 基准驱动：规模 × 算法 × 数据形态
+└─ tests/
+   ├─ correctness/        # 每个算法一份快照式正确性测试
+   ├─ stability/          # 稳定性契约测试（对象按次键排序）
+   └─ property/           # 属性测试（排序结果恒等 sorted、长度不变等）
+```
+
+**工具链选型理由**
+- **Vitest**：比 Jest 启动快、原生 TS、内置 `bench()` API，可一份工具链覆盖测试+基准，减少依赖。若无 bench API 需求则退回 `tinybench`。
+- **fast-check**（可选）：属性测试，断言「任意输入下结果恒为有序」，补强单测捕捉极端用例。
+- **ESLint + Prettier**：统一风格；`strict` TS 保证类型零 `any`。
+
+**P0 验收**
+- `npm test` 通过 0 实现的占位测试。
+- `npm run bench -- --dry` 能打印「N 种算法 × M 种规模」执行矩阵表头。
+
+---
+
+## 2. 功能拆解（按新特性逐步开发）
+
+每个里程碑都是可独立交付、可测试的增量。编号 `Px` 代表阶段，`Fx` 代表在该阶段交付的特性。
+
+### P1：最小可排序——冒泡排序（建立接口契约）
+
+**目的**：先确立「可选比较器 + 排序方向 + 泛型」的对外接口，再用最朴素算法验证管线贯通。
+
+- **F1.1 类型契约**：`types.ts`
+  - `type Comparator<T> = (a: T, b: T) => number`（负/零/正，与 stdlib 对齐）。
+  - `interface SortOptions<T> { compare?: Comparator<T>; order?: 'asc'|'desc'; inPlace?: boolean }`。
+  - 默认比较器对 `number` 直接比较；对 `string` 用 `localeCompare`；混合类型抛 `TypeError`。
+- **F1.2 冒泡排序**：`bubbleSort.ts`
+  - 原地实现，返回同数组（`inPlace:true` 默认）或副本（`inPlace:false`）。
+  - **早期终止优化**：单趟无交换即 return（best case O(n)），作为 P4 的伏笔先埋入。
+- **F1.3 正确性测试**：`bubbleSort.spec.ts`
+  - 空数组、单元素、升序、降序、含负数、含 NaN（默认比较器约定 NaN 排尾）。
+- **P1 验收**：`npm test` 通过；`isSorted(result)` 恒真。
+
+### P2：经典 O(n log n) 与对照系
+
+**目的**：引入工业级两强 + 对照算法，让基准第一次产生「可读的差距」。
+
+- **F2.1 插入排序** `insertionSort.ts`：对「近有序/小规模」极度友好，作为 P4 混合排序的子例程伏笔。小数组(<16)近乎 O(n)。
+- **F2.2 选择排序** `selectionSort.ts`：唯一好处是「最多 n 次交换」，写入成本高的场景才用；显式标注不稳定。
+- **F2.3 归并排序** `mergeSort.ts`
+  - 顶向下递归版（教学基准线）。
+  - 稳定排序契约的**唯一**标杆实现，其他算法的稳定性测试以它为标准比照。
+- **F2.4 快速排序** `quickSort.ts`
+  - 经典 Lomuto 分区（朴素，作为 worst case 演示）。
+  - Hoare 分区变体（减少 swap 次数）。
+  - **稳定性实验**：实验性、可开关的稳定版（用索引作为次键），仅用于与归并对比，默认关闭。
+- **F2.5 正确性测试矩阵**：对每个新算法复制 P1 测试集，新增「重复值顺序稳定性」分组（归并应保序，选择/快排 Lomuto 应破坏）。
+
+### P3：进阶算法与工程化特性
+
+**目的**：补齐堆排序 + 工程化「类型泛化 / 大数据 / 特殊数据集」。
+
+- **F3.1 堆排序** `heapSort.ts`
+  - 原地建堆 `heapify` + 逐次取顶。
+  - 不稳定但保证 worst-case O(n log n)，作为「快排退化时的备选」与 P4 Introsort 衔接。
+- **F3.2 精简 TimSort** `timSortLite.ts`
+  - 教学型：识别 run + 自然有序段 + galloping 省略。
+  - 目的：与引擎 `Array.prototype.sort`（V8 用 TimSort）行为对照，解释「为什么自写很难赢 stdlib」。
+- **F3.3 类型泛化**：对 `BigInt`、`Date`（按时间戳）、自定义对象的统一入口；`comparator` 工厂 `byKey<T,K>(fn)`。
+- **F3.4 特殊数据集基准** `datasets.ts`
+  - `random(n)`、`nearlySorted(n, swaps)`、`reverseSorted(n)`、`fewUnique(n, k)`、`allEqual(n)`。
+  - 每种数据集对应一种「病态」：快排怕已排序、冒泡喜已排序、选择排序与数据无关。
+- **F3.5 统一调度入口** `index.ts`
+  - `sort(arr, opts?)` 默认走「P4 Introsort」，但 `opts.algorithm` 可显式指定任意已实现算法，便于基准切换。
+
+### P4：性能优化特性（见 §3 详述）
+
+**目的**：把前三阶段暴露的瓶颈，以“特性”形式逐步消除。
+
+- **F4.1 混合排序 Introsort** `hybrid/introsort.ts`
+- **F4.2 快排 Pivot 策略三选**：首元素 / 随机 / 三数取中 / Ninther——做成可注入的 `pivotStrategy`。
+- **F4.3 迭代化归并** `mergeSortIterative`：消除递归栈，避免大数据栈溢出，并配合 TypedArray。
+- **F4.4 小数组切换插入排序**：`INSERTION_THRESHOLD` 常量，规模 ≤ 阈值短路到插入排序。
+- **F4.5 TypedArray 专用通道**：`Float64Array` / `Int32Array` 走无装箱、无比较器虚调用的快路径。
+
+### P5：基准对比与可观测性（收尾特性）
+
+- **F5.1 基准驱动** `bench/run.ts`
+  - 矩阵：`算法 ∈ {7种}` × `规模 ∈ {1e3,1e4,1e5,1e6}` × `数据集 ∈ {5种}`。
+  - 每格取 k=7 轮，去最值取中位数，输出 Markdown 表格（耗时 ms）。
+  - 随机数据用**可固定种子**的 PRNG（如 `mulberry32`），保证复现。
+- **F5.2 性能护栏测试**：用 Vitest `bench` API 写「性能回归」式断言（相对宽松的阈值，防硬件抖动）——仅 CI 趋势用，不作硬约束。
+- **F5.3 复杂度可视化**：输出 `bench/report.md`，含「规模 vs 时间」对数坐标表，便于肉眼判断是否贴合 n / n log n / n²。
+
+---
+
+## 3. 性能优化（瓶颈点与方案探讨）
+
+> 优化以「特性」在 P4 逐步交付。本节只讨论设计权衡，不展开实现。
+
+### 3.1 快速排序的 worst-case 退化（核心瓶颈）
+
+**瓶颈**：朴素快排首选元素为 pivot，在「已排序 / 逆序 / 全等」输入下分区极度不均，退化为 O(n²)，且递归深度达 O(n)，大数据量下直接栈溢出。
+
+**方案探讨**
+- **三数取中 (median-of-three)**：取首/中/尾的中位数作 pivot。代价 O(1)，消除绝大多数已排序病态。对随机数据略增常数开销但可忽略。
+- **随机 pivot**：概率性避免退化，但需 PRNG；本库已有 `mulberry32` 可复用。随机化使 worst case 只是「极低概率」而非结构性消除。
+- **Ninther（Tukey）**：对规模较大时，三段三数取中再取中。常数更高但对极规整数据更稳。可作为 `pivotStrategy` 的最高档可选注入。
+- **三路分区 (Dutch national flag)**：处理「大量重复键」时把等于 pivot 的段单独划出，彻底压扁全等/少唯一值数据集的递归树。直觉上对 `fewUnique` 数据集收益最大。
+
+**取舍**：默认采用「三数取中 + 三路分区」，Ninther 作为高级选项。随机 pivot 仅保留为对照测试用。
+
+### 3.2 小数组的常数因子浪费
+
+**瓶颈**：递归快排 / 归并在小数组上，函数调用、栈帧、分区边界判断的固定开销远超算法本身；对 n≤16，插入排序实测更快（O(n²) 但 n 小、cache 友好、无递归）。
+
+**方案**：Introsort 底层与 mergeSort 递归叶节点统一在 `INSERTION_THRESHOLD ≈ 16~24` 处切换到插入排序。阈值通过 §5 基准在目标引擎上扫描一次确定，落到常量。
+
+### 3.3 大数据的递归栈溢出 / 内存
+
+**瓶颈**
+- 快排递归深度最坏 O(n)。归并递归 O(log n) 但需要 O(n) 辅助空间，超大数组带来 GC/分配压力。
+
+**方案**
+- **快排尾递归消去 + 显式栈**：对较大子段优先处理、较小子段入栈，把递归深度从 O(n) 压到 O(log n)。
+- **迭代化归并** `mergeSortIterative`：自底向上按 2 的幂逐层合并，零递归；辅助数组复用一份 ping-pong buffer，避免每层分配。
+- **Introsort 的递归深度监控**：当深度超过 `2⌊log₂ n⌋` 即切换堆排序，保证 worst case O(n log n) ——这是 Introsort 的定义性手段。
+
+### 3.4 装箱与比较器虚调用开销（JS/TS 特有）
+
+**瓶颈**：泛型 `T` 比较须经比较器函数间接调用，V8 难以内联；`number` 装进对象数组会触发隐藏类跳变与装箱，缓存局部性变差。
+
+**方案**
+- **TypedArray 快通道**：检测输入为 `Float64Array` / `Int32Array` 时走专用数值实现，内联 `<` 比较，零装箱、紧凑连续内存。接口层透明：同 `sort()` 入口自动派发。
+- **比较器零分配**：避免在热循环里创建闭包；`ascending` / `descending` 用静态绑定的高阶函数产出，单次构造。
+- **swap 瘦身**：默认用临时变量 swap；`XOR swap` 在数值 TypedArray 通道上做 A/B 对比，记录是否真有收益（实测在现代 V8 上常无收益甚至变慢，留作对比结论而非默认）。
+
+### 3.5 稳定性的性能代价
+
+**瓶颈**：稳定（保序）排序要么需 O(n) 额外空间（归并），要么需附带原始索引次键（破坏紧凑性）。引擎选择 TimSort 便是为「天然有序段多」的真实数据以接近 O(n) 跑稳定排序。
+
+**方案**
+- 默认对标 stdlib：**需要稳定**时默认走引擎 `Array.prototype.sort`（兜底），自写排序仅在「接受不稳定」或「TypedArray 数值」时启用。
+- 暴露 `stable: true` 选项时，对不稳定算法通过 attach-index 转稳定，明确标注「性能损耗」并供基准量化。
+
+### 3.6 缓存/内存局部性
+
+**瓶颈**：原地快排在小段内连续访问，cache 友好；归并的 ping-pong 在两缓冲区间跳跃，cache miss 有代价；堆排序的 `siftDown` 在跨度大的父子节点间跳跃，常常实测慢于理论复杂度。
+
+**方案**：在 §5 量化「理论 vs 实测」差距，并据此决定堆排序仅作 worst-case 兜底、不进入默认路径。归并采用「单份辅助 buffer + 按段拷贝」而非每次分配。
+
+---
+
+## 4. 测试矩阵（验收口径）
+
+| 维度 | 内容 |
+|------|------|
+| 正确性 | 空集/单元素/有序/逆序/含重复/含 NaN/含负数/随机大样本，逐算法 |
+| 稳定性 | 对象数组按次键排序，断言同键原序（归并/TimSort 稳，其他按契约） |
+| 属性测试 | fast-check：任意 `number[]` 经任意已实现算法后满足 `isSorted ∧ length 不变 ∧ 元素多重集相等` |
+| 边界 | 极大 n（触发栈深的退化用例）、`Object.is` 精度边界（±0） |
+| 性能 | §5 基准 + 回归基准（宽松阈值，仅趋势告警） |
+
+---
+
+## 5. 交付里程碑与验收
+
+| 阶段 | 关键交付物 | 验收标准 |
+|------|-----------|---------|
+| P0 | 项目脚手架 + 工具链 | `npm test` / `npm run bench --dry` 可跑，目录骨架到位 |
+| P1 | 冒泡排序 + 类型契约 + 首份测试 | 冒泡通过全正例/边界，接口契约冻结 |
+| P2 | 插入/选择/归并/快排 + 稳定性测试 | 4 算法通过；归并稳定性测试绿、选择/快排稳定性测试按契约红/绿 |
+| P3 | 堆排/TimSort 精简/类型泛化/数据集/统一入口 | 7 种算法齐全；特殊数据集基准产出首份对比表 |
+| P4 | Introsort + Pivot 策略 + 迭代归并 + 小数组切换 + TypedArray 通道 | 默认 `sort()` 在已排序/全等/逆序数据上不再退化；TypedArray 通道相对泛型通道耗时下降可量化 |
+| P5 | 基准驱动 + 复杂度可视化 + 回归基准 | `bench/report.md` 产出；各算法在 log-log 图上复杂度斜率符合预期 |
+
+---
+
+## 6. 风险与对策
+
+| 风险 | 影响 | 对策 |
+|------|------|------|
+| 自写排序被 stdlib 全量碾压，库价值存疑 | 团队动力 | 明确「教学对比 + 可控定制」定位，基准里**刻意保留 stdlib 对照列**，诚实呈现差距 |
+| 性能基准受宿主抖动影响复现性 | 结论失真 | 固定种子 PRNG、多轮取中位数、记录宿主/Node 版本、回归基准用宽松阈值 |
+| TS strict 下泛型比较器类型复杂度高 | 开发摩擦 | `Comparator<T>` 与 `byKey` 工厂集中收口，避免在算法内部重复定义 |
+| 递归深度在 V8 上仍可能爆栈 | 大数据崩溃 | 默认 Introsort 含深度监控，并提供迭代化路径作为最终保险 |
+
+---
+
+## 7. 待决问题（实施阶段再定）
+
+1. `INSERTION_THRESHOLD` 的具体取值（随引擎版本漂移，需一次基准扫描）。
+2. 是否引入 `tinybench` 还是直接用 Vitest `bench` API（取决于 Vitest 版本支持度）。
+3. 是否公开「稳定版快排」（attach-index）或在内部仅作教学标注。
+4. BigInt / TypedArray 是否进入 v1 默认通道，还是作为 v2 扩展。
